@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from app.config import settings
 from app.notifier import format_listing, format_stock_alert, get_updates, send_telegram_message
-from app.scraper import fetch_all_watches, fetch_store_watches, filter_watches
+from app.scraper import BlockedError, fetch_all_watches, fetch_store_watches, filter_watches
 from app.state import BotState
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -207,6 +207,15 @@ async def main() -> None:
         started = time.monotonic()
         try:
             await run_once(state, cache, scrape_every)
+        except BlockedError as exc:
+            logger.error("Stopping job due to block/rate-limit: %s", exc)
+            state.save()
+            if settings.owner_id():
+                send_telegram_message(
+                    f"⚠️ Job stopped: {exc}\n\nIncrease SCRAPE_EVERY or check GitHub Actions logs.",
+                    settings.owner_id(),
+                )
+            raise SystemExit(1)
         except Exception:
             logger.exception("Check failed")
         if started + every >= end:
