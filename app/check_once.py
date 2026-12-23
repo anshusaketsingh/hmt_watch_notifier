@@ -1,0 +1,195 @@
+"""One run: read Telegram commands, check HMT stock, send alerts and replies."""
+import asyncio
+import logging
+import os
+import time
+from datetime import datetime, timezone
+
+from app.config import settings
+from app.notifier import format_listing, format_stock_alert, get_updates, send_telegram_message
+from app.scraper import fetch_all_watches, fetch_store_watches, filter_watches
+from app.state import BotState
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # URLs contain the bot token
+logger = logging.getLogger("check_once")
+
+HELP = (
+    "HMT Watch Bot - checks hmtwatches.in and hmtwatches.store about every minute.\n"
+    "Replies can take a minute or two.\n\n"
+    "Commands:\n"
+    "- status : your keywords + matching watches that are in stock now, with links\n"
+    "- check : only the matching watches in stock right now\n"
+    "- find <name> : one-time search of both sites, e.g. 'find kohinoor' (doesn't change your list)\n"
+    "- help : show this message\n\n"
+    "You get an automatic alert whenever a matching watch comes into stock."
+)
+OWNER_HELP = (
+    "\n\nOwner-only commands:\n"
+    "- approve <chat id> : give someone view access\n"
+    "- remove <chat id> : revoke access\n"
+    "- users : list who has access\n"
+    "- watch <keyword> : add a keyword to get alerts for (e.g. watch pilot)\n"
+    "- watch all : get alerts for every watch\n"
+    "- unwatch <keyword> : remove a keyword"
+)
+
+
+def parse_commands(state: BotState) -> list[tuple[str, str, str]]:
+    """Read new messages, apply keyword changes. Returns [(kind, arg, chat_id)]."""
+    pending: list[tuple[str, str, str]] = []
+    settings.approved_viewers = list(state.viewers)
+    allowed = settings.allowed_chat_ids()
+    for upd in get_updates(state.last_update_id + 1):
+        state.last_update_id = max(state.last_update_id, upd["update_id"])
+        msg = upd.get("message") or {}
+        text = (msg.get("text") or "").strip()
+        chat_id = str(msg.get("chat", {}).get("id", ""))
+        contact = msg.get("contact") or {}
+        if not chat_id or not (text or contact):
+            continue
+        if chat_id not in settings.allowed_chat_ids():
+            sender = msg.get("from", {})
+            name = " ".join(filter(None, [sender.get("first_name"), sender.get("last_name")])) or "unknown"
+            username = f"@{sender['username']}" if sender.get("username") else "no username"
+            phone = contact.get("phone_number")
+            if phone:  # they chose to share their number
+                send_telegram_message(
+                    f"Access request update: {name} ({username}), chat ID {chat_id}, shared phone: +{phone.lstrip('+')}",
+                    settings.owner_id(),
+                )
+                send_telegram_message("Thanks, your number was sent to the owner.", chat_id)
+                continue
+            send_telegram_message(
+                "Sorry, you're not authorised to use this bot. "
+                "Your request has been sent to the owner. If approved, you'll be able to use the bot.",
+                chat_id,
+                share_contact=True,
+            )
+            if chat_id not in state.requested and allowed:
+                state.requested.add(chat_id)  # notify the owner only once per person
+                send_telegram_message(
+                    f"Access request: {name} ({username}) wants to use the bot.\n"
+                    f"Chat ID: {chat_id}\n"
+                    "Phone: not shared (Telegram doesn't reveal it unless they tap the share button)\n\n"
+                    f"To approve, reply:  approve {chat_id}",
+                    settings.owner_id(),
+                )
+            continue
+        is_owner = chat_id == settings.owner_id()
+        cmd = text.lstrip("/").split("@")[0].strip().lower() if text.startswith("/") else text.lower()
+        if cmd in ("help", "start", "hi", "hello"):
+            pending.append(("reply", HELP + (OWNER_HELP if is_owner else ""), chat_id))
+        elif cmd in ("status", "check"):
+            pending.append((cmd, "", chat_id))
+        elif cmd.startswith(("find ", "search ")):
+            term = cmd.split(" ", 1)[1].strip()
+            if term:
+                pending.append(("find", term, chat_id))
+        elif cmd.startswith(("approve ", "remove ", "users")) and not is_owner:
+            pending.append(("reply", "Only the owner can manage users.", chat_id))
+        elif cmd.startswith("approve "):
+            uid = cmd.split(" ", 1)[1].strip()
+            if not uid.lstrip("-").isdigit():
+                pending.append(("reply", "Usage: approve <chat id> (numbers only)", chat_id))
+            elif uid in settings.allowed_chat_ids():
+                pending.append(("reply", f"{uid} already has access.", chat_id))
+            else:
+                state.viewers.append(uid)
+                settings.approved_viewers = list(state.viewers)
+                send_telegram_message("You've been approved. You'll now get stock alerts. Send 'help' to see what you can do.", uid)
+                pending.append(("reply", f"Approved {uid} as a viewer.", chat_id))
+        elif cmd.startswith("remove "):
+            uid = cmd.split(" ", 1)[1].strip()
+            if uid in state.viewers:
+                state.viewers.remove(uid)
+                settings.approved_viewers = list(state.viewers)
+                pending.append(("reply", f"Removed {uid}.", chat_id))
+            else:
+                pending.append(("reply", f"{uid} is not a viewer.", chat_id))
+        elif cmd == "users":
+            viewers = [v for v in settings.allowed_chat_ids() if v != settings.owner_id()]
+            pending.append(("reply", f"Owner: {settings.owner_id()}\nViewers: {', '.join(viewers) or 'none'}", chat_id))
+        elif cmd.startswith(("watch ", "unwatch ")) and not is_owner:
+            pending.append(("reply", "Only the owner can change the watch list. You can use status, check and find.", chat_id))
+        elif cmd.startswith("watch "):
+            kw = cmd[6:].strip()
+            if kw == "all":
+                state.keywords = []
+                pending.append(("reply", "Now watching ALL HMT watches.", chat_id))
+            elif kw:
+                if kw not in state.keywords:
+                    state.keywords.append(kw)
+                pending.append(("reply", f"Added '{kw}'. Watching: {', '.join(state.keywords)}", chat_id))
+        elif cmd.startswith("unwatch "):
+            kw = cmd[8:].strip()
+            if kw in state.keywords:
+                state.keywords.remove(kw)
+                left = ", ".join(state.keywords) or "ALL watches"
+                pending.append(("reply", f"Removed '{kw}'. Now watching: {left}", chat_id))
+            else:
+                pending.append(("reply", f"'{kw}' was not in your watch list.", chat_id))
+        else:
+            pending.append(("reply", "Unknown command. Send 'help'.", chat_id))
+    return pending
+
+
+async def run_once(state: BotState) -> None:
+    pending = parse_commands(state)
+    state.save()  # persist offset/keywords even if scraping fails below
+
+    if any(p[0] == "find" for p in pending):
+        await fetch_store_watches(deep=True)  # full crawl so searches see the whole store
+    watches = await fetch_all_watches()
+    matched = filter_watches(watches, state.keywords)
+    in_stock = [w for w in matched if w.in_stock]
+    in_stock_urls = {w.url for w in in_stock}
+    new = [w for w in in_stock if w.url not in state.notified_urls]
+    checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    # Forget items no longer in stock so a restock alerts again
+    state.notified_urls &= in_stock_urls
+    if new and send_telegram_message(format_stock_alert(new)):
+        state.notified_urls.update(w.url for w in new)
+
+    kw_str = ", ".join(state.keywords) or "ALL watches"
+    for kind, arg, chat_id in pending:
+        if kind == "status":
+            reply = (f"Tracking: {kw_str}\nChecked at: {checked_at}\n"
+                     f"In stock now: {len(in_stock)} of {len(matched)} matching\n\n"
+                     + (format_listing(in_stock) if in_stock else "Nothing matching is in stock right now.")
+                     + "\n\n(Use 'find <name>' to see out-of-stock watches too.)")
+        elif kind == "check":
+            reply = format_stock_alert(in_stock[:10]) if in_stock else \
+                f"Checked {len(watches)} watches. None matching ({kw_str}) in stock."
+        elif kind == "find":
+            hits = filter_watches(watches, [arg])
+            reply = (f"Results for '{arg}' ({sum(w.in_stock for w in hits)} in stock of {len(hits)}):\n\n"
+                     + format_listing(hits)) if hits else f"No watches found for '{arg}'."
+        else:
+            reply = arg
+        send_telegram_message(reply, chat_id)
+    state.save()
+    logger.info("%d scraped, %d matching, %d in stock, %d new alerts, %d commands",
+                len(watches), len(matched), len(in_stock), len(new), len(pending))
+
+
+async def main() -> None:
+    """Run once, or loop every CHECK_EVERY seconds for LOOP_SECONDS (used by the 5-min cron)."""
+    loop_seconds = int(os.getenv("LOOP_SECONDS", "0"))
+    every = int(os.getenv("CHECK_EVERY", "60"))
+    state = BotState(settings.state_file, settings.parsed_keywords())
+    end = time.monotonic() + loop_seconds
+    while True:
+        started = time.monotonic()
+        try:
+            await run_once(state)
+        except Exception:
+            logger.exception("Check failed")
+        if started + every >= end:
+            break
+        await asyncio.sleep(every - (time.monotonic() - started))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
