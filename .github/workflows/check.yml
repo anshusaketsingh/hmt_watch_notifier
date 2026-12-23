@@ -29,7 +29,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           WATCH_KEYWORDS: ${{ vars.WATCH_KEYWORDS }}
           LOOP_SECONDS: "270"
-          CHECK_EVERY: "60"
+          CHECK_EVERY: "10"
+          SCRAPE_EVERY: "30"
         run: python -m app.check_once
       - name: Commit state
         if: always()

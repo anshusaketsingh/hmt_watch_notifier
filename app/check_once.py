@@ -15,8 +15,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)  # URLs contain the bot tok
 logger = logging.getLogger("check_once")
 
 HELP = (
-    "HMT Watch Bot - checks hmtwatches.in and hmtwatches.store about every minute.\n"
-    "Replies can take a minute or two.\n\n"
+    "HMT Watch Bot - checks hmtwatches.in and hmtwatches.store every 30s.\n"
+    "Replies arrive within ~10s while a job is active.\n\n"
     "Commands:\n"
     "- status : your keywords + matching watches that are in stock now, with links\n"
     "- check : only the matching watches in stock right now\n"
@@ -134,26 +134,50 @@ def parse_commands(state: BotState) -> list[tuple[str, str, str]]:
     return pending
 
 
-async def run_once(state: BotState) -> None:
+async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
+    """Poll Telegram every tick; scrape HMT every scrape_every seconds or on check/find."""
     pending = parse_commands(state)
     state.save()  # persist offset/keywords even if scraping fails below
 
-    if any(p[0] == "find" for p in pending):
-        await fetch_store_watches(deep=True)  # full crawl so searches see the whole store
-    watches = await fetch_all_watches()
+    immediate = [p for p in pending if p[0] == "reply"]
+    for _, reply, chat_id in immediate:
+        send_telegram_message(reply, chat_id)
+
+    deferred = [p for p in pending if p[0] != "reply"]
+    needs_deep = any(p[0] == "find" for p in deferred)
+    needs_fresh = any(p[0] in ("check", "find") for p in deferred)
+    due = (time.monotonic() - cache["last_scrape"]) >= scrape_every
+
+    if due or needs_fresh or not cache["watches"]:
+        if needs_deep:
+            await fetch_store_watches(deep=True)  # full crawl so searches see the whole store
+        watches = await fetch_all_watches()
+        cache["watches"] = watches
+        cache["checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        cache["last_scrape"] = time.monotonic()
+
+        matched = filter_watches(watches, state.keywords)
+        in_stock = [w for w in matched if w.in_stock]
+        in_stock_urls = {w.url for w in in_stock}
+        new = [w for w in in_stock if w.url not in state.notified_urls]
+
+        # Forget items no longer in stock so a restock alerts again
+        state.notified_urls &= in_stock_urls
+        if new and send_telegram_message(format_stock_alert(new)):
+            state.notified_urls.update(w.url for w in new)
+        state.save()
+        logger.info("%d scraped, %d matching, %d in stock, %d new alerts, %d commands",
+                    len(watches), len(matched), len(in_stock), len(new), len(pending))
+    elif pending:
+        logger.info("Handled %d commands (cached scrape from %s)", len(pending), cache["checked_at"])
+
+    watches = cache["watches"]
+    checked_at = cache["checked_at"]
     matched = filter_watches(watches, state.keywords)
     in_stock = [w for w in matched if w.in_stock]
-    in_stock_urls = {w.url for w in in_stock}
-    new = [w for w in in_stock if w.url not in state.notified_urls]
-    checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-    # Forget items no longer in stock so a restock alerts again
-    state.notified_urls &= in_stock_urls
-    if new and send_telegram_message(format_stock_alert(new)):
-        state.notified_urls.update(w.url for w in new)
-
     kw_str = ", ".join(state.keywords) or "ALL watches"
-    for kind, arg, chat_id in pending:
+
+    for kind, arg, chat_id in deferred:
         if kind == "status":
             reply = (f"Tracking: {kw_str}\nChecked at: {checked_at}\n"
                      f"In stock now: {len(in_stock)} of {len(matched)} matching\n\n"
@@ -167,28 +191,27 @@ async def run_once(state: BotState) -> None:
             reply = (f"Results for '{arg}' ({sum(w.in_stock for w in hits)} in stock of {len(hits)}):\n\n"
                      + format_listing(hits)) if hits else f"No watches found for '{arg}'."
         else:
-            reply = arg
+            continue
         send_telegram_message(reply, chat_id)
-    state.save()
-    logger.info("%d scraped, %d matching, %d in stock, %d new alerts, %d commands",
-                len(watches), len(matched), len(in_stock), len(new), len(pending))
 
 
 async def main() -> None:
-    """Run once, or loop every CHECK_EVERY seconds for LOOP_SECONDS (used by the 5-min cron)."""
+    """Run once, or poll Telegram every CHECK_EVERY s and scrape every SCRAPE_EVERY s."""
     loop_seconds = int(os.getenv("LOOP_SECONDS", "0"))
-    every = int(os.getenv("CHECK_EVERY", "60"))
+    every = int(os.getenv("CHECK_EVERY", "10"))
+    scrape_every = int(os.getenv("SCRAPE_EVERY", "30"))
     state = BotState(settings.state_file, settings.parsed_keywords())
+    cache: dict = {"watches": [], "checked_at": "pending", "last_scrape": -1e9}
     end = time.monotonic() + loop_seconds
     while True:
         started = time.monotonic()
         try:
-            await run_once(state)
+            await run_once(state, cache, scrape_every)
         except Exception:
             logger.exception("Check failed")
         if started + every >= end:
             break
-        await asyncio.sleep(every - (time.monotonic() - started))
+        await asyncio.sleep(max(0.0, every - (time.monotonic() - started)))
 
 
 if __name__ == "__main__":
