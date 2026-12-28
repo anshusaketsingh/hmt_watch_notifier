@@ -10,7 +10,9 @@ HMT_ALL_PRODUCTS_URL = f"{HMT_BASE_URL}/all_product"
 HMT_SITEMAP_URL = f"{HMT_BASE_URL}/sitemap.xml"
 HMT_COOKIES = {"hmt_ok": "1"}
 _in_sitemap_urls: list[str] = []
-MAX_IN_PRODUCT_PAGES = 20  # polite cap per check/find
+_in_cursor = 0
+MAX_IN_PRODUCT_PAGES = 20  # polite cap per check/find when keywords are set
+IN_ROTATE_PER_CHECK = 10  # polite rotating batch per check when watching ALL watches
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -150,40 +152,54 @@ async def _get_in_sitemap_urls(client: httpx.AsyncClient) -> list[str]:
 
 
 async def fetch_hmt_watches(timeout: float = 20.0, keywords: list[str] | None = None) -> list[WatchItem]:
-    """Fetch /all_product plus matching /product-... URLs from hmtwatches.in/sitemap.xml."""
+    """Fetch /all_product plus matching (or rotating, for 'watch all') sitemap /product- URLs."""
+    global _in_cursor
     async with httpx.AsyncClient(headers=HEADERS, cookies=HMT_COOKIES, follow_redirects=True, timeout=timeout) as client:
         resp = await client.get(HMT_ALL_PRODUCTS_URL)
         _check_not_blocked("hmtwatches.in", resp.status_code, resp.text)
         resp.raise_for_status()
-        items_by_url = {w.url: w for w in parse_hmt_products(resp.text)}
+        fresh_all = parse_hmt_products(resp.text)
+        fresh_all_urls = {w.url for w in fresh_all}
+        items_by_url = {w.url: w for w in fresh_all}
+        for cached_url, cached_item in _in_product_cache.items():
+            items_by_url.setdefault(cached_url, cached_item)
 
+        sm_urls = await _get_in_sitemap_urls(client)
+        unseen = [u for u in sm_urls if u not in fresh_all_urls]
         if keywords:
-            sm_urls = await _get_in_sitemap_urls(client)
             todo = [
                 u for u in sm_urls
-                if u not in items_by_url and any(
-                    all(tok in u.lower() for tok in kw.split()) for kw in keywords
-                )
+                if u not in fresh_all_urls
+                and any(all(tok in u.lower() for tok in kw.split()) for kw in keywords)
             ][:MAX_IN_PRODUCT_PAGES]
-            if todo:
-                sem = asyncio.Semaphore(5)
+        elif unseen:
+            todo = [
+                unseen[(_in_cursor + i) % len(unseen)]
+                for i in range(min(IN_ROTATE_PER_CHECK, len(unseen)))
+            ]
+            _in_cursor += IN_ROTATE_PER_CHECK
+        else:
+            todo = []
 
-                async def _fetch_one(url: str) -> None:
-                    async with sem:
-                        r = await client.get(url)
-                        _check_not_blocked("hmtwatches.in", r.status_code, r.text)
-                        if r.status_code == 200:
-                            main_item = parse_hmt_product_detail(r.text, url)
-                            if main_item:
-                                items_by_url[url] = main_item
-                                _in_product_cache[url] = main_item
-                            for card in parse_hmt_products(r.text):
-                                items_by_url.setdefault(card.url, card)
+        if todo:
+            sem = asyncio.Semaphore(5)
 
-                results = await asyncio.gather(*[_fetch_one(u) for u in todo], return_exceptions=True)
-                for res in results:
-                    if isinstance(res, BlockedError):
-                        raise res
+            async def _fetch_one(url: str) -> None:
+                async with sem:
+                    r = await client.get(url)
+                    _check_not_blocked("hmtwatches.in", r.status_code, r.text)
+                    if r.status_code == 200:
+                        main_item = parse_hmt_product_detail(r.text, url)
+                        if main_item:
+                            items_by_url[url] = main_item
+                            _in_product_cache[url] = main_item
+                        for card in parse_hmt_products(r.text):
+                            items_by_url.setdefault(card.url, card)
+
+            results = await asyncio.gather(*[_fetch_one(u) for u in todo], return_exceptions=True)
+            for res in results:
+                if isinstance(res, BlockedError):
+                    raise res
         return list(items_by_url.values())
 
 
