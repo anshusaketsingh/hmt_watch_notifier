@@ -156,6 +156,7 @@ async def fetch_hmt_watches(
     timeout: float = 20.0,
     keywords: list[str] | None = None,
     full_scan: bool = False,
+    priority_urls: set[str] | None = None,
 ) -> list[WatchItem]:
     """Fetch /all_product plus matching (or rotating/full) sitemap /product- URLs."""
     global _in_cursor
@@ -171,22 +172,28 @@ async def fetch_hmt_watches(
 
         sm_urls = await _get_in_sitemap_urls(client)
         unseen = [u for u in sm_urls if u not in fresh_all_urls]
+        prio_in = [
+            u for u in sorted(priority_urls or ())
+            if u.startswith(HMT_BASE_URL) and u not in fresh_all_urls and u not in _in_product_cache
+        ]
         if full_scan:
             todo = unseen
         elif keywords:
-            todo = [
+            matched_sm = [
                 u for u in sm_urls
                 if u not in fresh_all_urls
                 and any(all(tok in u.lower() for tok in kw.split()) for kw in keywords)
-            ][:MAX_IN_PRODUCT_PAGES]
+            ]
+            todo = list(dict.fromkeys(prio_in + matched_sm))[:MAX_IN_PRODUCT_PAGES]
         elif unseen:
-            todo = [
+            rot = [
                 unseen[(_in_cursor + i) % len(unseen)]
                 for i in range(min(IN_ROTATE_PER_CHECK, len(unseen)))
             ]
             _in_cursor += IN_ROTATE_PER_CHECK
+            todo = list(dict.fromkeys(prio_in + rot))[:IN_ROTATE_PER_CHECK]
         else:
-            todo = []
+            todo = prio_in[:IN_ROTATE_PER_CHECK]
 
         if todo:
             sem = asyncio.Semaphore(8 if full_scan else 6)
@@ -257,7 +264,11 @@ def parse_store_products(html: str) -> dict[str, WatchItem]:
     return found
 
 
-async def fetch_store_watches(timeout: float = 25.0, deep: bool = False) -> list[WatchItem]:
+async def fetch_store_watches(
+    timeout: float = 25.0,
+    deep: bool = False,
+    priority_urls: set[str] | None = None,
+) -> list[WatchItem]:
     """Home page + product pages. Deep (or first call): crawl until no new products are found."""
     global _store_cursor
     deep = deep or not _store_pool
@@ -283,22 +294,30 @@ async def fetch_store_watches(timeout: float = 25.0, deep: bool = False) -> list
                 visited.update(todo)
                 await fetch([f"{STORE_BASE}/product/{p}" for p in todo])
         elif all_ids:
-            await fetch([
-                f"{STORE_BASE}/product/{all_ids[(_store_cursor + i) % len(all_ids)]}"
+            prio_ids = [
+                u.rsplit("/", 1)[-1]
+                for u in sorted(priority_urls or ())
+                if u.startswith(f"{STORE_BASE}/product/") and u.rsplit("/", 1)[-1] not in _store_pool
+            ]
+            rot_ids = [
+                all_ids[(_store_cursor + i) % len(all_ids)]
                 for i in range(min(STORE_PAGES_PER_CHECK, len(all_ids)))
-            ])
+            ]
             _store_cursor += STORE_PAGES_PER_CHECK
+            picked = list(dict.fromkeys(prio_ids + rot_ids))[:STORE_PAGES_PER_CHECK]
+            await fetch([f"{STORE_BASE}/product/{pid}" for pid in picked])
     return list(_store_pool.values())
 
 
 async def fetch_all_watches(
     keywords: list[str] | None = None,
     full_scan: bool = False,
+    priority_urls: set[str] | None = None,
 ) -> list[WatchItem]:
     """Fetch from both sites; one site failing does not block the other."""
     results = await asyncio.gather(
-        fetch_hmt_watches(keywords=keywords, full_scan=full_scan),
-        fetch_store_watches(),
+        fetch_hmt_watches(keywords=keywords, full_scan=full_scan, priority_urls=priority_urls),
+        fetch_store_watches(priority_urls=priority_urls),
         return_exceptions=True,
     )
     items: list[WatchItem] = []

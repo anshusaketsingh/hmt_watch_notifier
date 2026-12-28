@@ -156,18 +156,23 @@ async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
             for kind, arg, _ in deferred:
                 if kind == "find" and arg not in search_kws:
                     search_kws.append(arg)
-        watches = await fetch_all_watches(keywords=search_kws, full_scan=needs_full_in)
+        watches = await fetch_all_watches(
+            keywords=search_kws,
+            full_scan=needs_full_in,
+            priority_urls=state.notified_urls,
+        )
         cache["watches"] = watches
         cache["checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         cache["last_scrape"] = time.monotonic()
 
         matched = filter_watches(watches, state.keywords)
         in_stock = [w for w in matched if w.in_stock]
-        in_stock_urls = {w.url for w in in_stock}
+        out_of_stock_urls = {w.url for w in watches if not w.in_stock}
         new = [w for w in in_stock if w.url not in state.notified_urls]
 
-        # Forget items no longer in stock so a restock alerts again
-        state.notified_urls &= in_stock_urls
+        # Only forget items we actually fetched and saw out of stock
+        # (uses all fetched watches so unwatched items still clear when they sell out)
+        state.notified_urls -= out_of_stock_urls
         if new and send_telegram_message(format_stock_alert(new)):
             state.notified_urls.update(w.url for w in new)
         state.save()
