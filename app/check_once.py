@@ -146,16 +146,17 @@ async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
     deferred = [p for p in pending if p[0] != "reply"]
     needs_deep = any(p[0] == "find" for p in deferred)
     needs_fresh = any(p[0] in ("check", "find") for p in deferred)
+    needs_full_in = any(p[0] in ("status", "check") for p in deferred)
     due = (time.monotonic() - cache["last_scrape"]) >= scrape_every
 
-    if due or needs_fresh or not cache["watches"]:
+    if due or needs_fresh or needs_full_in or not cache["watches"]:
         search_kws = list(state.keywords)
         if needs_deep:
             await fetch_store_watches(deep=True)  # full crawl so searches see more of the store
             for kind, arg, _ in deferred:
                 if kind == "find" and arg not in search_kws:
                     search_kws.append(arg)
-        watches = await fetch_all_watches(keywords=search_kws)
+        watches = await fetch_all_watches(keywords=search_kws, full_scan=needs_full_in)
         cache["watches"] = watches
         cache["checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         cache["last_scrape"] = time.monotonic()

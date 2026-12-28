@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+import time
 from dataclasses import dataclass
 import httpx
 from bs4 import BeautifulSoup
@@ -11,8 +12,8 @@ HMT_SITEMAP_URL = f"{HMT_BASE_URL}/sitemap.xml"
 HMT_COOKIES = {"hmt_ok": "1"}
 _in_sitemap_urls: list[str] = []
 _in_cursor = 0
-MAX_IN_PRODUCT_PAGES = 20  # polite cap per check/find when keywords are set
-IN_ROTATE_PER_CHECK = 10  # polite rotating batch per check when watching ALL watches
+MAX_IN_PRODUCT_PAGES = 25  # polite cap per check/find when keywords are set
+IN_ROTATE_PER_CHECK = 25  # covers all ~115 non-/all_product URLs in ~5 checks (2.5 min)
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -151,8 +152,12 @@ async def _get_in_sitemap_urls(client: httpx.AsyncClient) -> list[str]:
     return _in_sitemap_urls
 
 
-async def fetch_hmt_watches(timeout: float = 20.0, keywords: list[str] | None = None) -> list[WatchItem]:
-    """Fetch /all_product plus matching (or rotating, for 'watch all') sitemap /product- URLs."""
+async def fetch_hmt_watches(
+    timeout: float = 20.0,
+    keywords: list[str] | None = None,
+    full_scan: bool = False,
+) -> list[WatchItem]:
+    """Fetch /all_product plus matching (or rotating/full) sitemap /product- URLs."""
     global _in_cursor
     async with httpx.AsyncClient(headers=HEADERS, cookies=HMT_COOKIES, follow_redirects=True, timeout=timeout) as client:
         resp = await client.get(HMT_ALL_PRODUCTS_URL)
@@ -166,7 +171,9 @@ async def fetch_hmt_watches(timeout: float = 20.0, keywords: list[str] | None = 
 
         sm_urls = await _get_in_sitemap_urls(client)
         unseen = [u for u in sm_urls if u not in fresh_all_urls]
-        if keywords:
+        if full_scan:
+            todo = unseen
+        elif keywords:
             todo = [
                 u for u in sm_urls
                 if u not in fresh_all_urls
@@ -182,7 +189,7 @@ async def fetch_hmt_watches(timeout: float = 20.0, keywords: list[str] | None = 
             todo = []
 
         if todo:
-            sem = asyncio.Semaphore(5)
+            sem = asyncio.Semaphore(8 if full_scan else 6)
 
             async def _fetch_one(url: str) -> None:
                 async with sem:
@@ -213,7 +220,7 @@ STORE_PAT = re.compile(
 )
 _store_pool: dict[str, WatchItem] = {}  # product id -> latest known item
 _store_sitemap_ids: list[str] = []  # all product UUIDs from sitemap.xml
-_store_cursor = 0
+_store_cursor = int(time.time() // 300) * 27  # advance slice across ephemeral CI runs
 STORE_PAGES_PER_CHECK = 3  # extra product pages fetched per check (round-robin)
 logger = logging.getLogger(__name__)
 
@@ -284,10 +291,13 @@ async def fetch_store_watches(timeout: float = 25.0, deep: bool = False) -> list
     return list(_store_pool.values())
 
 
-async def fetch_all_watches(keywords: list[str] | None = None) -> list[WatchItem]:
+async def fetch_all_watches(
+    keywords: list[str] | None = None,
+    full_scan: bool = False,
+) -> list[WatchItem]:
     """Fetch from both sites; one site failing does not block the other."""
     results = await asyncio.gather(
-        fetch_hmt_watches(keywords=keywords),
+        fetch_hmt_watches(keywords=keywords, full_scan=full_scan),
         fetch_store_watches(),
         return_exceptions=True,
     )
