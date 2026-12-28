@@ -9,16 +9,17 @@ MAX_CHARS = 4000
 
 
 def format_stock_alert(watches: list[WatchItem]) -> str:
-    """Format in-stock watches into a readable alert."""
-    lines = [f"HMT Watch Alert ({len(watches)} available):"]
-    for idx, watch in enumerate(watches, start=1):
+    """Format in-stock watches into a readable alert (hmtwatches.in first)."""
+    ordered = sorted(watches, key=lambda w: (w.source != "hmtwatches.in", w.title))
+    lines = [f"HMT Watch Alert ({len(ordered)} available):"]
+    for idx, watch in enumerate(ordered, start=1):
         lines.append(f"{idx}. {watch.title} [{watch.source}]\n   Price: {watch.price}\n   {watch.url}")
     return "\n\n".join(lines)
 
 
 def format_listing(watches: list[WatchItem], limit: int = 40) -> str:
-    """List watches with stock status and links (in-stock first)."""
-    ordered = sorted(watches, key=lambda w: (not w.in_stock, w.title))[:limit]
+    """List watches with stock status and links (in-stock first, then .in before .store)."""
+    ordered = sorted(watches, key=lambda w: (not w.in_stock, w.source != "hmtwatches.in", w.title))[:limit]
     lines = []
     for w in ordered:
         mark = "IN STOCK" if w.in_stock else "out of stock"

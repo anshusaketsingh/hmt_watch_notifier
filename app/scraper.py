@@ -5,7 +5,12 @@ from dataclasses import dataclass
 import httpx
 from bs4 import BeautifulSoup
 
-HMT_ALL_PRODUCTS_URL = "https://www.hmtwatches.in/all_product"
+HMT_BASE_URL = "https://www.hmtwatches.in"
+HMT_ALL_PRODUCTS_URL = f"{HMT_BASE_URL}/all_product"
+HMT_SITEMAP_URL = f"{HMT_BASE_URL}/sitemap.xml"
+HMT_COOKIES = {"hmt_ok": "1"}
+_in_sitemap_urls: list[str] = []
+MAX_IN_PRODUCT_PAGES = 20  # polite cap per check/find
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -53,6 +58,9 @@ class WatchItem:
     source: str = "hmtwatches.in"
 
 
+_in_product_cache: dict[str, WatchItem] = {}
+
+
 def parse_hmt_products(html: str) -> list[WatchItem]:
     """Parse product cards from the HMT all_product HTML page."""
     soup = BeautifulSoup(html, "html.parser")
@@ -87,36 +95,127 @@ def parse_hmt_products(html: str) -> list[WatchItem]:
 
 
 def filter_watches(watches: list[WatchItem], keywords: list[str]) -> list[WatchItem]:
-    """Filter watches by keyword list; an empty list matches all watches."""
+    """Filter watches by keyword list (multi-word matches in any order); empty matches all."""
     if not keywords:
         return watches
     return [
         w
         for w in watches
-        if any(kw in w.title.lower() or kw in w.url.lower() for kw in keywords)
+        if any(
+            all(tok in f"{w.title.lower()} {w.url.lower()}" for tok in kw.split())
+            for kw in keywords
+        )
     ]
 
 
-async def fetch_hmt_watches(timeout: float = 20.0) -> list[WatchItem]:
-    """Fetch and parse all watch listings from HMT Watches."""
-    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=timeout) as client:
+def parse_hmt_product_detail(html: str, url: str) -> WatchItem | None:
+    """Parse the main product from an individual hmtwatches.in/product-... page."""
+    soup = BeautifulSoup(html, "html.parser")
+    title_el = soup.select_one("p.product-description") or soup.select_one(".bc_pd_name")
+    if not title_el:
+        return None
+    title = " ".join(title_el.get_text(" ", strip=True).split())
+    price_el = soup.select_one("h4.price.discountPrice") or soup.select_one("h4.price")
+    if price_el:
+        raw_price = " ".join(price_el.get_text(" ", strip=True).split())
+        num_m = re.search(r"[\d,]+", raw_price)
+        price = f"RS. {num_m.group(0)}" if num_m else raw_price
+    else:
+        price_m = re.search(r"(?:RS\.?|₹|MRP)\s*[\d,]+", soup.get_text(" ", strip=True), re.I)
+        price = price_m.group(0).upper() if price_m else "N/A"
+    # Main product availability: check vote/notify-me elements specifically
+    oos_el = soup.select_one("p.vote")
+    has_oos = bool(oos_el and "out of stock" in oos_el.get_text(" ", strip=True).lower())
+    notify_el = soup.select_one("a.add-to-cart")
+    has_notify = bool(notify_el and "notify me" in notify_el.get_text(" ", strip=True).lower())
+    in_stock = not (has_oos or has_notify)
+    return WatchItem(title=title, price=price, url=url, in_stock=in_stock, source="hmtwatches.in")
+
+
+async def _get_in_sitemap_urls(client: httpx.AsyncClient) -> list[str]:
+    global _in_sitemap_urls
+    if _in_sitemap_urls:
+        return _in_sitemap_urls
+    try:
+        r = await client.get(HMT_SITEMAP_URL)
+        _check_not_blocked("hmtwatches.in", r.status_code, r.text)
+        if r.status_code == 200:
+            urls = re.findall(r"<loc>(.*?)</loc>", r.text)
+            _in_sitemap_urls = [u.strip() for u in urls if "/product-" in u]
+    except BlockedError:
+        raise
+    except Exception:
+        logger.warning("Failed to fetch hmtwatches.in sitemap.xml")
+    return _in_sitemap_urls
+
+
+async def fetch_hmt_watches(timeout: float = 20.0, keywords: list[str] | None = None) -> list[WatchItem]:
+    """Fetch /all_product plus matching /product-... URLs from hmtwatches.in/sitemap.xml."""
+    async with httpx.AsyncClient(headers=HEADERS, cookies=HMT_COOKIES, follow_redirects=True, timeout=timeout) as client:
         resp = await client.get(HMT_ALL_PRODUCTS_URL)
         _check_not_blocked("hmtwatches.in", resp.status_code, resp.text)
         resp.raise_for_status()
-        return parse_hmt_products(resp.text)
+        items_by_url = {w.url: w for w in parse_hmt_products(resp.text)}
+
+        if keywords:
+            sm_urls = await _get_in_sitemap_urls(client)
+            todo = [
+                u for u in sm_urls
+                if u not in items_by_url and any(
+                    all(tok in u.lower() for tok in kw.split()) for kw in keywords
+                )
+            ][:MAX_IN_PRODUCT_PAGES]
+            if todo:
+                sem = asyncio.Semaphore(5)
+
+                async def _fetch_one(url: str) -> None:
+                    async with sem:
+                        r = await client.get(url)
+                        _check_not_blocked("hmtwatches.in", r.status_code, r.text)
+                        if r.status_code == 200:
+                            main_item = parse_hmt_product_detail(r.text, url)
+                            if main_item:
+                                items_by_url[url] = main_item
+                                _in_product_cache[url] = main_item
+                            for card in parse_hmt_products(r.text):
+                                items_by_url.setdefault(card.url, card)
+
+                results = await asyncio.gather(*[_fetch_one(u) for u in todo], return_exceptions=True)
+                for res in results:
+                    if isinstance(res, BlockedError):
+                        raise res
+        return list(items_by_url.values())
 
 
 # ---------------- hmtwatches.store ----------------
 STORE_BASE = "https://www.hmtwatches.store"
+STORE_SITEMAP_URL = f"{STORE_BASE}/sitemap.xml"
 STORE_PAT = re.compile(
     r'"primaryProductId":"([0-9a-f-]+)".*?"sku":"[0-9a-f-]+".*?"name":"([^"]*)"'
     r'.*?"discountedPrice":(\d+).*?"inStock":(true|false)',
     re.S,
 )
 _store_pool: dict[str, WatchItem] = {}  # product id -> latest known item
+_store_sitemap_ids: list[str] = []  # all product UUIDs from sitemap.xml
 _store_cursor = 0
 STORE_PAGES_PER_CHECK = 3  # extra product pages fetched per check (round-robin)
 logger = logging.getLogger(__name__)
+
+
+async def _get_store_sitemap_ids(client: httpx.AsyncClient) -> list[str]:
+    global _store_sitemap_ids
+    if _store_sitemap_ids:
+        return _store_sitemap_ids
+    try:
+        r = await client.get(STORE_SITEMAP_URL)
+        _check_not_blocked("hmtwatches.store", r.status_code, r.text)
+        if r.status_code == 200:
+            _store_sitemap_ids = sorted(set(re.findall(r"/product/([0-9a-f-]+)", r.text)))
+    except BlockedError:
+        raise
+    except Exception:
+        logger.warning("Failed to fetch hmtwatches.store sitemap.xml")
+    return _store_sitemap_ids
 
 
 def parse_store_products(html: str) -> dict[str, WatchItem]:
@@ -150,6 +249,8 @@ async def fetch_store_watches(timeout: float = 25.0, deep: bool = False) -> list
                     _store_pool.update(parse_store_products(r.text))
 
         await fetch([STORE_BASE + "/"])
+        sm_ids = await _get_store_sitemap_ids(client)
+        all_ids = sorted(set(_store_pool) | set(sm_ids))
         if deep:
             visited: set[str] = set()
             for _ in range(4):
@@ -158,19 +259,22 @@ async def fetch_store_watches(timeout: float = 25.0, deep: bool = False) -> list
                     break
                 visited.update(todo)
                 await fetch([f"{STORE_BASE}/product/{p}" for p in todo])
-        else:
-            ids = sorted(_store_pool)
+        elif all_ids:
             await fetch([
-                f"{STORE_BASE}/product/{ids[(_store_cursor + i) % len(ids)]}"
-                for i in range(min(STORE_PAGES_PER_CHECK, len(ids)))
+                f"{STORE_BASE}/product/{all_ids[(_store_cursor + i) % len(all_ids)]}"
+                for i in range(min(STORE_PAGES_PER_CHECK, len(all_ids)))
             ])
             _store_cursor += STORE_PAGES_PER_CHECK
     return list(_store_pool.values())
 
 
-async def fetch_all_watches() -> list[WatchItem]:
+async def fetch_all_watches(keywords: list[str] | None = None) -> list[WatchItem]:
     """Fetch from both sites; one site failing does not block the other."""
-    results = await asyncio.gather(fetch_hmt_watches(), fetch_store_watches(), return_exceptions=True)
+    results = await asyncio.gather(
+        fetch_hmt_watches(keywords=keywords),
+        fetch_store_watches(),
+        return_exceptions=True,
+    )
     items: list[WatchItem] = []
     for name, r in zip(("hmtwatches.in", "hmtwatches.store"), results):
         if isinstance(r, BlockedError):
