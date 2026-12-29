@@ -158,11 +158,11 @@ async def _get_with_429_retry(client: httpx.AsyncClient, url: str, site: str) ->
     for attempt in range(2):
         r = await client.get(url)
         if r.status_code == 429 and attempt == 0:
-            raw_wait = r.headers.get("Retry-After", "10")
+            raw_wait = r.headers.get("Retry-After", "60")
             try:
-                wait_s = max(5, min(30, int(float(raw_wait))))
+                wait_s = max(15, min(90, int(float(raw_wait))))
             except ValueError:
-                wait_s = 10
+                wait_s = 60
             logger.warning("%s returned 429; backing off %ds before retrying once", site, wait_s)
             await asyncio.sleep(wait_s)
             continue

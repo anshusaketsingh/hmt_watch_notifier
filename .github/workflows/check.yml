@@ -30,7 +30,9 @@ jobs:
           WATCH_KEYWORDS: ${{ vars.WATCH_KEYWORDS }}
           LOOP_SECONDS: "270"
           CHECK_EVERY: "10"
-          SCRAPE_EVERY: "30"
+          SCRAPE_EVERY: "60"
+          SCRAPE_FAST_EVERY: "30"
+          FAST_WINDOW_SECONDS: "300"
         run: python -m app.check_once
       - name: Commit state
         if: always()

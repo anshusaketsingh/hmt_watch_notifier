@@ -146,10 +146,11 @@ async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
     deferred = [p for p in pending if p[0] != "reply"]
     needs_deep = any(p[0] == "find" for p in deferred)
     needs_fresh = any(p[0] in ("check", "find") for p in deferred)
-    needs_full_in = any(p[0] in ("status", "check") for p in deferred)
-    due = (time.monotonic() - cache["last_scrape"]) >= scrape_every
+    now_m = time.monotonic()
+    effective_every = cache["fast_every"] if now_m < cache["fast_until"] else scrape_every
+    due = (now_m - cache["last_scrape"]) >= effective_every
 
-    if due or needs_fresh or needs_full_in or not cache["watches"]:
+    if due or needs_fresh or not cache["watches"]:
         search_kws = list(state.keywords)
         if needs_deep:
             for kind, arg, _ in deferred:
@@ -159,7 +160,7 @@ async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
                 await fetch_store_watches(deep=True)
         watches = await fetch_all_watches(
             keywords=search_kws,
-            full_scan=needs_full_in,
+            full_scan=False,
             priority_urls=state.notified_urls,
         )
         cache["watches"] = watches
@@ -170,6 +171,16 @@ async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
         in_stock = [w for w in matched if w.in_stock]
         out_of_stock_urls = {w.url for w in watches if not w.in_stock}
         new = [w for w in in_stock if w.url not in state.notified_urls]
+
+        prev_count = cache.get("last_in_stock_count")
+        cache["last_in_stock_count"] = len(in_stock)
+        if new or (prev_count is not None and len(in_stock) != prev_count):
+            cache["fast_until"] = time.monotonic() + cache["fast_window"]
+            logger.info(
+                "Stock activity detected; fast scrape (%ds) active for %ds",
+                cache["fast_every"],
+                cache["fast_window"],
+            )
 
         # Only forget items we actually fetched and saw out of stock
         # (uses all fetched watches so unwatched items still clear when they sell out)
@@ -207,12 +218,22 @@ async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
 
 
 async def main() -> None:
-    """Run once, or poll Telegram every CHECK_EVERY s and scrape every SCRAPE_EVERY s."""
+    """Run once, or poll Telegram every CHECK_EVERY s with adaptive SCRAPE_EVERY / SCRAPE_FAST_EVERY."""
     loop_seconds = int(os.getenv("LOOP_SECONDS", "0"))
     every = int(os.getenv("CHECK_EVERY", "10"))
-    scrape_every = int(os.getenv("SCRAPE_EVERY", "30"))
+    scrape_every = int(os.getenv("SCRAPE_EVERY", "60"))
+    fast_every = int(os.getenv("SCRAPE_FAST_EVERY", "30"))
+    fast_window = int(os.getenv("FAST_WINDOW_SECONDS", "300"))
     state = BotState(settings.state_file, settings.parsed_keywords())
-    cache: dict = {"watches": [], "checked_at": "pending", "last_scrape": -1e9}
+    cache: dict = {
+        "watches": [],
+        "checked_at": "pending",
+        "last_scrape": -1e9,
+        "fast_every": fast_every,
+        "fast_window": fast_window,
+        "fast_until": -1e9,
+        "last_in_stock_count": None,
+    }
     end = time.monotonic() + loop_seconds
     while True:
         started = time.monotonic()
