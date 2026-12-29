@@ -15,12 +15,13 @@ logging.getLogger("httpx").setLevel(logging.WARNING)  # URLs contain the bot tok
 logger = logging.getLogger("check_once")
 
 HELP = (
-    "HMT Watch Bot - checks hmtwatches.in and hmtwatches.store every 30s.\n"
+    "HMT Watch Bot - checks hmtwatches.in every 60s (30s during restocks).\n"
     "Replies arrive within ~10s while a job is active.\n\n"
     "Commands:\n"
     "- status : your keywords + matching watches that are in stock now, with links\n"
+    "- watchlist : list all watches currently being tracked (in stock & out of stock)\n"
     "- check : only the matching watches in stock right now\n"
-    "- find <name> : one-time search of both sites, e.g. 'find kohinoor' (doesn't change your list)\n"
+    "- find <name> : one-time search, e.g. 'find kohinoor' (doesn't change your list)\n"
     "- help : show this message\n\n"
     "You get an automatic alert whenever a matching watch comes into stock."
 )
@@ -80,7 +81,7 @@ def parse_commands(state: BotState) -> list[tuple[str, str, str]]:
         cmd = text.lstrip("/").split("@")[0].strip().lower() if text.startswith("/") else text.lower()
         if cmd in ("help", "start", "hi", "hello"):
             pending.append(("reply", HELP + (OWNER_HELP if is_owner else ""), chat_id))
-        elif cmd in ("status", "check"):
+        elif cmd in ("status", "watchlist", "check"):
             pending.append((cmd, "", chat_id))
         elif cmd.startswith(("find ", "search ")):
             term = cmd.split(" ", 1)[1].strip()
@@ -151,17 +152,15 @@ async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
     due = (now_m - cache["last_scrape"]) >= effective_every
 
     if due or needs_fresh or not cache["watches"]:
-        search_kws = list(state.keywords)
-        if needs_deep:
-            for kind, arg, _ in deferred:
-                if kind == "find" and arg not in search_kws:
-                    search_kws.append(arg)
-            if os.getenv("ENABLE_STORE", "0").strip().lower() in ("1", "true", "yes"):
-                await fetch_store_watches(deep=True)
+        find_terms = [arg for kind, arg, _ in deferred if kind == "find"]
+        search_kws = list(dict.fromkeys(find_terms + list(state.keywords)))
+        if needs_deep and os.getenv("ENABLE_STORE", "0").strip().lower() in ("1", "true", "yes"):
+            await fetch_store_watches(deep=True)
         watches = await fetch_all_watches(
             keywords=search_kws,
             full_scan=False,
             priority_urls=state.notified_urls,
+            find_terms=find_terms,
         )
         cache["watches"] = watches
         cache["checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -204,7 +203,14 @@ async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
             reply = (f"Tracking: {kw_str}\nChecked at: {checked_at}\n"
                      f"In stock now: {len(in_stock)} of {len(matched)} matching\n\n"
                      + (format_listing(in_stock) if in_stock else "Nothing matching is in stock right now.")
-                     + "\n\n(Use 'find <name>' to see out-of-stock watches too.)")
+                     + "\n\n(Use 'watchlist' to see all tracked watches, or 'find <name>' to search.)")
+        elif kind == "watchlist":
+            limit = 60
+            reply = (f"Watchlist ({kw_str})\nChecked at: {checked_at}\n"
+                     f"Tracking {len(matched)} watches ({len(in_stock)} in stock):\n\n"
+                     + (format_listing(matched, limit=limit) if matched else "No watches currently match your watchlist."))
+            if len(matched) > limit:
+                reply += f"\n\n...and {len(matched) - limit} more."
         elif kind == "check":
             reply = format_stock_alert(in_stock[:10]) if in_stock else \
                 f"Checked {len(watches)} watches. None matching ({kw_str}) in stock."

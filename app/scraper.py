@@ -12,8 +12,8 @@ HMT_SITEMAP_URL = f"{HMT_BASE_URL}/sitemap.xml"
 HMT_COOKIES = {"hmt_ok": "1"}
 _in_sitemap_urls: list[str] = []
 _in_cursor = 0
-MAX_IN_PRODUCT_PAGES = 10  # polite cap per check/find when keywords are set
-IN_ROTATE_PER_CHECK = 10  # polite rotating batch per check when watching ALL watches
+MAX_IN_PRODUCT_PAGES = 25  # polite cap per check/find when keywords are set
+IN_ROTATE_PER_CHECK = 25  # polite rotating batch per check when watching ALL watches
 IN_FETCH_DELAY = 0.3  # small pause between product-page fetches to avoid 429s
 HEADERS = {
     "User-Agent": (
@@ -176,6 +176,7 @@ async def fetch_hmt_watches(
     keywords: list[str] | None = None,
     full_scan: bool = False,
     priority_urls: set[str] | None = None,
+    find_terms: list[str] | None = None,
 ) -> list[WatchItem]:
     """Fetch /all_product plus matching (or rotating/full) sitemap /product- URLs."""
     global _in_cursor
@@ -194,8 +195,16 @@ async def fetch_hmt_watches(
             u for u in sorted(priority_urls or ())
             if u.startswith(HMT_BASE_URL) and u not in fresh_all_urls and u not in _in_product_cache
         ]
+        find_sm = [
+            u for u in sm_urls
+            if u not in fresh_all_urls
+            and any(all(tok in u.lower() for tok in ft.split()) for ft in (find_terms or ()))
+        ]
         if full_scan:
             todo = unseen
+        elif find_sm:
+            # Explicit 'find <name>' terms always go first so [:MAX_IN_PRODUCT_PAGES] never truncates them
+            todo = list(dict.fromkeys(find_sm + prio_in))[:MAX_IN_PRODUCT_PAGES]
         elif keywords:
             matched_sm = [
                 u for u in sm_urls
@@ -331,12 +340,13 @@ async def fetch_all_watches(
     keywords: list[str] | None = None,
     full_scan: bool = False,
     priority_urls: set[str] | None = None,
+    find_terms: list[str] | None = None,
 ) -> list[WatchItem]:
     """Fetch from hmtwatches.in only (set ENABLE_STORE=1 to re-enable hmtwatches.store)."""
     import os
     if os.getenv("ENABLE_STORE", "0").strip().lower() in ("1", "true", "yes"):
         results = await asyncio.gather(
-            fetch_hmt_watches(keywords=keywords, full_scan=full_scan, priority_urls=priority_urls),
+            fetch_hmt_watches(keywords=keywords, full_scan=full_scan, priority_urls=priority_urls, find_terms=find_terms),
             fetch_store_watches(priority_urls=priority_urls),
             return_exceptions=True,
         )
@@ -351,4 +361,4 @@ async def fetch_all_watches(
         if all(isinstance(r, Exception) for r in results):
             raise RuntimeError("Both sites failed")
         return items
-    return await fetch_hmt_watches(keywords=keywords, full_scan=full_scan, priority_urls=priority_urls)
+    return await fetch_hmt_watches(keywords=keywords, full_scan=full_scan, priority_urls=priority_urls, find_terms=find_terms)
