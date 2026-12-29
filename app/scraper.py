@@ -12,8 +12,9 @@ HMT_SITEMAP_URL = f"{HMT_BASE_URL}/sitemap.xml"
 HMT_COOKIES = {"hmt_ok": "1"}
 _in_sitemap_urls: list[str] = []
 _in_cursor = 0
-MAX_IN_PRODUCT_PAGES = 25  # polite cap per check/find when keywords are set
-IN_ROTATE_PER_CHECK = 25  # covers all ~115 non-/all_product URLs in ~5 checks (2.5 min)
+MAX_IN_PRODUCT_PAGES = 10  # polite cap per check/find when keywords are set
+IN_ROTATE_PER_CHECK = 10  # polite rotating batch per check when watching ALL watches
+IN_FETCH_DELAY = 0.3  # small pause between product-page fetches to avoid 429s
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -152,6 +153,24 @@ async def _get_in_sitemap_urls(client: httpx.AsyncClient) -> list[str]:
     return _in_sitemap_urls
 
 
+async def _get_with_429_retry(client: httpx.AsyncClient, url: str, site: str) -> httpx.Response:
+    """GET a URL with a single Retry-After backoff retry on HTTP 429 before raising BlockedError."""
+    for attempt in range(2):
+        r = await client.get(url)
+        if r.status_code == 429 and attempt == 0:
+            raw_wait = r.headers.get("Retry-After", "10")
+            try:
+                wait_s = max(5, min(30, int(float(raw_wait))))
+            except ValueError:
+                wait_s = 10
+            logger.warning("%s returned 429; backing off %ds before retrying once", site, wait_s)
+            await asyncio.sleep(wait_s)
+            continue
+        _check_not_blocked(site, r.status_code, r.text)
+        return r
+    raise BlockedError(f"{site} blocked or rate-limited (HTTP 429)")
+
+
 async def fetch_hmt_watches(
     timeout: float = 20.0,
     keywords: list[str] | None = None,
@@ -161,8 +180,7 @@ async def fetch_hmt_watches(
     """Fetch /all_product plus matching (or rotating/full) sitemap /product- URLs."""
     global _in_cursor
     async with httpx.AsyncClient(headers=HEADERS, cookies=HMT_COOKIES, follow_redirects=True, timeout=timeout) as client:
-        resp = await client.get(HMT_ALL_PRODUCTS_URL)
-        _check_not_blocked("hmtwatches.in", resp.status_code, resp.text)
+        resp = await _get_with_429_retry(client, HMT_ALL_PRODUCTS_URL, "hmtwatches.in")
         resp.raise_for_status()
         fresh_all = parse_hmt_products(resp.text)
         fresh_all_urls = {w.url for w in fresh_all}
@@ -196,12 +214,11 @@ async def fetch_hmt_watches(
             todo = prio_in[:IN_ROTATE_PER_CHECK]
 
         if todo:
-            sem = asyncio.Semaphore(8 if full_scan else 6)
+            sem = asyncio.Semaphore(3 if full_scan else 2)
 
             async def _fetch_one(url: str) -> None:
                 async with sem:
-                    r = await client.get(url)
-                    _check_not_blocked("hmtwatches.in", r.status_code, r.text)
+                    r = await _get_with_429_retry(client, url, "hmtwatches.in")
                     if r.status_code == 200:
                         main_item = parse_hmt_product_detail(r.text, url)
                         if main_item:
@@ -209,6 +226,7 @@ async def fetch_hmt_watches(
                             _in_product_cache[url] = main_item
                         for card in parse_hmt_products(r.text):
                             items_by_url.setdefault(card.url, card)
+                    await asyncio.sleep(IN_FETCH_DELAY)
 
             results = await asyncio.gather(*[_fetch_one(u) for u in todo], return_exceptions=True)
             for res in results:
@@ -314,20 +332,23 @@ async def fetch_all_watches(
     full_scan: bool = False,
     priority_urls: set[str] | None = None,
 ) -> list[WatchItem]:
-    """Fetch from both sites; one site failing does not block the other."""
-    results = await asyncio.gather(
-        fetch_hmt_watches(keywords=keywords, full_scan=full_scan, priority_urls=priority_urls),
-        fetch_store_watches(priority_urls=priority_urls),
-        return_exceptions=True,
-    )
-    items: list[WatchItem] = []
-    for name, r in zip(("hmtwatches.in", "hmtwatches.store"), results):
-        if isinstance(r, BlockedError):
-            raise r
-        if isinstance(r, Exception):
-            logger.error("Fetching %s failed: %r", name, r)
-        else:
-            items.extend(r)
-    if all(isinstance(r, Exception) for r in results):
-        raise RuntimeError("Both sites failed")
-    return items
+    """Fetch from hmtwatches.in only (set ENABLE_STORE=1 to re-enable hmtwatches.store)."""
+    import os
+    if os.getenv("ENABLE_STORE", "0").strip().lower() in ("1", "true", "yes"):
+        results = await asyncio.gather(
+            fetch_hmt_watches(keywords=keywords, full_scan=full_scan, priority_urls=priority_urls),
+            fetch_store_watches(priority_urls=priority_urls),
+            return_exceptions=True,
+        )
+        items: list[WatchItem] = []
+        for name, r in zip(("hmtwatches.in", "hmtwatches.store"), results):
+            if isinstance(r, BlockedError):
+                raise r
+            if isinstance(r, Exception):
+                logger.error("Fetching %s failed: %r", name, r)
+            else:
+                items.extend(r)
+        if all(isinstance(r, Exception) for r in results):
+            raise RuntimeError("Both sites failed")
+        return items
+    return await fetch_hmt_watches(keywords=keywords, full_scan=full_scan, priority_urls=priority_urls)

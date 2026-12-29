@@ -152,10 +152,11 @@ async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
     if due or needs_fresh or needs_full_in or not cache["watches"]:
         search_kws = list(state.keywords)
         if needs_deep:
-            await fetch_store_watches(deep=True)  # full crawl so searches see more of the store
             for kind, arg, _ in deferred:
                 if kind == "find" and arg not in search_kws:
                     search_kws.append(arg)
+            if os.getenv("ENABLE_STORE", "0").strip().lower() in ("1", "true", "yes"):
+                await fetch_store_watches(deep=True)
         watches = await fetch_all_watches(
             keywords=search_kws,
             full_scan=needs_full_in,
