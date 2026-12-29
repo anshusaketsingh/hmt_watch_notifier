@@ -1,5 +1,7 @@
 {
-  "keywords": [],
+  "keywords": [
+    "quartz"
+  ],
   "notified_urls": [
     "https://www.hmtwatches.in/product-1049-hmt-himalaya-quartz-blue-ips",
     "https://www.hmtwatches.in/product-1050-hmt-himalaya-quartz-green-ips",
@@ -8,8 +10,11 @@
     "https://www.hmtwatches.in/product-1274-hmt-womens-gandaberunda-jlgl-01-lbs-3",
     "https://www.hmtwatches.in/product-1275-hmt-stellar-dasl-06-p-white",
     "https://www.hmtwatches.in/product-194-hmt-stellar-dasl-01-white",
+    "https://www.hmtwatches.in/product-408-hmt-stellar-dasl-06-screw-white",
+    "https://www.hmtwatches.in/product-521-hmt-stellar-dasl-07-blue",
     "https://www.hmtwatches.in/product-522-hmt-stellar-dasl-07-green",
     "https://www.hmtwatches.in/product-523-hmt-stellar-dasl-07-silver",
+    "https://www.hmtwatches.in/product-524-hmt-stellar-dasl-07-grey",
     "https://www.hmtwatches.in/product-673-hmt-nass-13-white",
     "https://www.hmtwatches.in/product-807-hmt-nass-12-black",
     "https://www.hmtwatches.in/product-808-hmt-nass-12-blue",
@@ -17,7 +22,7 @@
     "https://www.hmtwatches.in/product-907-hmt-kedar-premium-gp-yellow2",
     "https://www.hmtwatches.in/product-908-hmt-kedar-premium-gp-white2"
   ],
-  "last_update_id": 605305737,
+  "last_update_id": 605305739,
   "viewers": [
     "1577205957"
   ],
