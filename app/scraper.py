@@ -98,18 +98,49 @@ def parse_hmt_products(html: str) -> list[WatchItem]:
     return items
 
 
-def filter_watches(watches: list[WatchItem], keywords: list[str]) -> list[WatchItem]:
-    """Filter watches by keyword list (multi-word matches in any order); empty matches all."""
-    if not keywords:
-        return watches
-    return [
-        w
-        for w in watches
-        if any(
-            all(tok in f"{w.title.lower()} {w.url.lower()}" for tok in kw.split())
-            for kw in keywords
-        )
-    ]
+def parse_price(price_str: str) -> int | None:
+    """Extract an integer INR price from strings like 'RS. 2899' or 'Rs. 2,899'."""
+    m = re.search(r"[\d,]+", price_str or "")
+    return int(m.group(0).replace(",", "")) if m else None
+
+
+def parse_price_limit(raw: str) -> int | None:
+    """Parse user-entered price limits like '5000', '5k', '3.5k', 'rs 5,000'. Returns None for off/0."""
+    text = raw.strip().lower().replace(",", "").replace("₹", "").replace("rs.", "").replace("rs", "").strip()
+    if text in ("", "0", "off", "none", "clear"):
+        return None
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(k)?", text)
+    if not m:
+        raise ValueError(f"Invalid price: {raw}")
+    val = float(m.group(1))
+    if m.group(2):
+        val *= 1000
+    return int(val) if val > 0 else None
+
+
+def filter_watches(
+    watches: list[WatchItem],
+    keywords: list[str],
+    max_price: int | None = None,
+) -> list[WatchItem]:
+    """Filter watches by keyword list (multi-word in any order) and optional max_price (INR)."""
+    result = watches
+    if keywords:
+        result = [
+            w
+            for w in result
+            if any(
+                all(tok in f"{w.title.lower()} {w.url.lower()}" for tok in kw.split())
+                for kw in keywords
+            )
+        ]
+    if max_price is not None and max_price > 0:
+        result = [
+            w
+            for w in result
+            if (p := parse_price(w.price)) is not None and p <= max_price
+        ]
+    return result
 
 
 def parse_hmt_product_detail(html: str, url: str) -> WatchItem | None:

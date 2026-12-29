@@ -28,6 +28,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           WATCH_KEYWORDS: ${{ vars.WATCH_KEYWORDS }}
+          PRICE: ${{ vars.PRICE }}
           LOOP_SECONDS: "270"
           CHECK_EVERY: "10"
           SCRAPE_EVERY: "60"

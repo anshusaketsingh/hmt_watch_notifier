@@ -5,9 +5,10 @@ from pathlib import Path
 class BotState:
     """Persists keywords, notified URLs and the Telegram update offset between runs."""
 
-    def __init__(self, path: str, default_keywords: list[str]) -> None:
+    def __init__(self, path: str, default_keywords: list[str], default_price: int | None = None) -> None:
         self.path = Path(path)
         self.keywords: list[str] = list(default_keywords)  # empty list = watch all
+        self.price: int | None = default_price  # optional upper price cap (INR); None = no limit
         self.notified_urls: set[str] = set()
         self.last_update_id: int = 0
         self.viewers: list[str] = []  # viewers approved via chat by the owner
@@ -23,6 +24,9 @@ class BotState:
             return
         if isinstance(data.get("keywords"), list):
             self.keywords = [str(k).lower() for k in data["keywords"]]
+        if "price" in data:
+            p = data.get("price")
+            self.price = int(p) if isinstance(p, (int, float)) and p > 0 else None
         self.notified_urls = {str(u) for u in data.get("notified_urls", [])}
         self.last_update_id = int(data.get("last_update_id", 0))
         self.viewers = [str(x) for x in data.get("viewers", [])]
@@ -31,6 +35,7 @@ class BotState:
     def save(self) -> None:
         payload = {
             "keywords": self.keywords,
+            "price": self.price,
             "notified_urls": sorted(self.notified_urls),
             "last_update_id": self.last_update_id,
             "viewers": self.viewers,

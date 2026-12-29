@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from app.config import settings
 from app.notifier import format_listing, format_stock_alert, get_updates, send_telegram_message
-from app.scraper import BlockedError, fetch_all_watches, fetch_store_watches, filter_watches
+from app.scraper import BlockedError, fetch_all_watches, fetch_store_watches, filter_watches, parse_price_limit
 from app.state import BotState
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -32,7 +32,8 @@ OWNER_HELP = (
     "- users : list who has access\n"
     "- watch <keyword> : add a keyword to get alerts for (e.g. watch pilot)\n"
     "- watch all : get alerts for every watch\n"
-    "- unwatch <keyword> : remove a keyword"
+    "- unwatch <keyword> : remove a keyword\n"
+    "- price <amount> : set upper INR price limit (e.g. price 5k, or 'price off')"
 )
 
 
@@ -111,8 +112,21 @@ def parse_commands(state: BotState) -> list[tuple[str, str, str]]:
         elif cmd == "users":
             viewers = [v for v in settings.allowed_chat_ids() if v != settings.owner_id()]
             pending.append(("reply", f"Owner: {settings.owner_id()}\nViewers: {', '.join(viewers) or 'none'}", chat_id))
-        elif cmd.startswith(("watch ", "unwatch ")) and not is_owner:
-            pending.append(("reply", "Only the owner can change the watch list. You can use status, check and find.", chat_id))
+        elif cmd.startswith(("watch ", "unwatch ", "price")) and not is_owner:
+            pending.append(("reply", "Only the owner can change the watch list or price limit. You can use status, watchlist, check and find.", chat_id))
+        elif cmd == "price" or cmd.startswith("price "):
+            raw_val = cmd[len("price"):].strip()
+            if not raw_val:
+                cur = f"RS. {state.price:,}" if state.price else "none"
+                pending.append(("reply", f"Current price limit: {cur}\nUsage: price 5k  (or 'price off')", chat_id))
+            else:
+                try:
+                    limit = parse_price_limit(raw_val)
+                    state.price = limit
+                    msg_txt = f"Price limit set to RS. {limit:,}." if limit else "Price limit cleared."
+                    pending.append(("reply", msg_txt, chat_id))
+                except ValueError:
+                    pending.append(("reply", "Invalid price. Try: price 5000, price 5k, or price off", chat_id))
         elif cmd.startswith("watch "):
             kw = cmd[6:].strip()
             if kw == "all":
@@ -166,7 +180,7 @@ async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
         cache["checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         cache["last_scrape"] = time.monotonic()
 
-        matched = filter_watches(watches, state.keywords)
+        matched = filter_watches(watches, state.keywords, max_price=state.price)
         in_stock = [w for w in matched if w.in_stock]
         out_of_stock_urls = {w.url for w in watches if not w.in_stock}
         new = [w for w in in_stock if w.url not in state.notified_urls]
@@ -194,9 +208,10 @@ async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
 
     watches = cache["watches"]
     checked_at = cache["checked_at"]
-    matched = filter_watches(watches, state.keywords)
+    matched = filter_watches(watches, state.keywords, max_price=state.price)
     in_stock = [w for w in matched if w.in_stock]
-    kw_str = ", ".join(state.keywords) or "ALL watches"
+    price_label = f" (max RS. {state.price:,})" if state.price else ""
+    kw_str = (", ".join(state.keywords) or "ALL watches") + price_label
 
     for kind, arg, chat_id in deferred:
         if kind == "status":
@@ -230,7 +245,7 @@ async def main() -> None:
     scrape_every = int(os.getenv("SCRAPE_EVERY", "60"))
     fast_every = int(os.getenv("SCRAPE_FAST_EVERY", "30"))
     fast_window = int(os.getenv("FAST_WINDOW_SECONDS", "300"))
-    state = BotState(settings.state_file, settings.parsed_keywords())
+    state = BotState(settings.state_file, settings.parsed_keywords(), settings.parsed_price())
     cache: dict = {
         "watches": [],
         "checked_at": "pending",
