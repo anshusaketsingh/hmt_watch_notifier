@@ -18,6 +18,13 @@ jobs:
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Sync latest main & git identity
+        run: |
+          git config user.name "hmt-bot"
+          git config user.email "hmt-bot@users.noreply.github.com"
+          git pull --ff-only origin main
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -29,7 +36,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           WATCH_KEYWORDS: ${{ vars.WATCH_KEYWORDS }}
           PRICE: ${{ vars.PRICE }}
-          LOOP_SECONDS: "270"
+          LOOP_SECONDS: "230"
           CHECK_EVERY: "10"
           SCRAPE_EVERY: "60"
           SCRAPE_FAST_EVERY: "30"
@@ -41,7 +48,9 @@ jobs:
       - name: Commit state
         if: always()
         run: |
-          git config user.name "hmt-bot"
-          git config user.email "hmt-bot@users.noreply.github.com"
+          cp state.json /tmp/hmt_state.json
+          git fetch origin main
+          git reset --mixed origin/main
+          cp /tmp/hmt_state.json state.json
           git add state.json
-          git diff --staged --quiet || (git commit -m "Update state [skip ci]" && git pull --rebase -q && git push)
+          git diff --staged --quiet || (git commit -m "Update state [skip ci]" && git push origin HEAD:main)

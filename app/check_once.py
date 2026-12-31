@@ -1,7 +1,9 @@
 """One run: read Telegram commands, check HMT stock, send alerts and replies."""
 import asyncio
+import json
 import logging
 import os
+import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -126,7 +128,7 @@ def parse_commands(state: BotState) -> list[tuple[str, str, str]]:
                     limit = parse_price_limit(raw_val)
                     state.price = limit
                     msg_txt = f"Price limit set to RS. {limit:,}." if limit else "Price limit cleared."
-                    pending.append(("reply", msg_txt, chat_id))
+                    pending.append(("config_reply", msg_txt, chat_id))
                 except ValueError:
                     pending.append(("reply", "Invalid price. Try: price 5000, price 5k, or price off", chat_id))
         elif cmd.startswith("watch "):
@@ -135,15 +137,21 @@ def parse_commands(state: BotState) -> list[tuple[str, str, str]]:
                 pending.append(("reply", "Usage: watch <keyword> (comma-separated allowed, or 'watch all')", chat_id))
             elif "all" in raw_kws:
                 state.keywords = []
-                pending.append(("reply", "Now watching ALL HMT watches.", chat_id))
+                pending.append(("config_reply", "Now watching ALL HMT watches.", chat_id))
             else:
                 added = []
                 for kw in raw_kws:
                     if kw not in state.keywords:
                         state.keywords.append(kw)
                         added.append(kw)
-                prefix = f"Added {', '.join(repr(k) for k in added)}. " if added else "Already watching. "
-                pending.append(("reply", f"{prefix}Watching: {', '.join(state.keywords)}", chat_id))
+                if added:
+                    pending.append((
+                        "config_reply",
+                        f"Added {', '.join(repr(k) for k in added)}. Watching: {', '.join(state.keywords)}",
+                        chat_id,
+                    ))
+                else:
+                    pending.append(("reply", f"Already watching. Watching: {', '.join(state.keywords)}", chat_id))
         elif cmd.startswith("unwatch "):
             raw_kws = [k.strip() for k in cmd[8:].split(",") if k.strip()]
             removed = [kw for kw in raw_kws if kw in state.keywords]
@@ -151,7 +159,11 @@ def parse_commands(state: BotState) -> list[tuple[str, str, str]]:
                 state.keywords.remove(kw)
             if removed:
                 left = ", ".join(state.keywords) or "ALL watches"
-                pending.append(("reply", f"Removed {', '.join(repr(k) for k in removed)}. Now watching: {left}", chat_id))
+                pending.append((
+                    "config_reply",
+                    f"Removed {', '.join(repr(k) for k in removed)}. Now watching: {left}",
+                    chat_id,
+                ))
             else:
                 pending.append(("reply", f"{', '.join(repr(k) for k in raw_kws)} was not in your watch list.", chat_id))
         else:
@@ -159,20 +171,70 @@ def parse_commands(state: BotState) -> list[tuple[str, str, str]]:
     return pending
 
 
+def persist_and_verify_state(state: BotState, push_git: bool = False) -> bool:
+    """Save state.json, verify on disk, and (in CI on watchlist changes) push immediately to origin/main."""
+    try:
+        state.save()
+        saved = json.loads(state.path.read_text(encoding="utf-8"))
+        if saved.get("keywords") != state.keywords or saved.get("price") != state.price:
+            logger.error("state.json verification mismatch on disk")
+            return False
+        if push_git and os.getenv("GITHUB_ACTIONS", "").lower() == "true":
+            raw_bytes = state.path.read_bytes()
+            subprocess.run(["git", "fetch", "origin", "main"], check=True, capture_output=True, timeout=20)
+            subprocess.run(["git", "reset", "--mixed", "origin/main"], check=True, capture_output=True, timeout=15)
+            state.path.write_bytes(raw_bytes)
+            subprocess.run(["git", "add", str(state.path)], check=True, capture_output=True, timeout=10)
+            diff = subprocess.run(["git", "diff", "--staged", "--quiet"])
+            if diff.returncode != 0:
+                subprocess.run(
+                    ["git", "commit", "-m", "Update watchlist state [skip ci]"],
+                    check=True,
+                    capture_output=True,
+                    timeout=15,
+                )
+                subprocess.run(
+                    ["git", "push", "origin", "HEAD:main"],
+                    check=True,
+                    capture_output=True,
+                    timeout=25,
+                )
+        return True
+    except Exception:
+        logger.exception("Failed to persist/push state.json")
+        return False
+
+
 async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
     """Poll Telegram every tick; scrape HMT every scrape_every s or immediately on check/find/watch/price change."""
     prev_kws, prev_price = list(state.keywords), state.price
     pending = parse_commands(state)
-    state.save()  # persist offset/keywords even if scraping fails below
     config_changed = (state.keywords != prev_kws) or (state.price != prev_price)
 
-    immediate = [p for p in pending if p[0] == "reply"]
-    for _, reply, chat_id in immediate:
-        send_telegram_message(reply, chat_id)
+    if config_changed and prev_kws:
+        # Clear stale notified_urls that weren't covered by prev_kws so newly-added keywords alert right away
+        state.notified_urls = {
+            u for u in state.notified_urls
+            if any(all(tok in u.lower() for tok in kw.split()) for kw in prev_kws)
+        }
 
-    deferred = [p for p in pending if p[0] != "reply"]
+    saved_ok = persist_and_verify_state(state, push_git=config_changed)
+    if config_changed and not saved_ok:
+        state.keywords, state.price = prev_kws, prev_price
+        persist_and_verify_state(state, push_git=False)
+
+    for kind, reply, chat_id in pending:
+        if kind == "reply":
+            send_telegram_message(reply, chat_id)
+        elif kind == "config_reply":
+            if saved_ok:
+                send_telegram_message(reply, chat_id)
+            else:
+                send_telegram_message("⚠️ Failed to save watchlist update to state; please try again.", chat_id)
+
+    deferred = [p for p in pending if p[0] not in ("reply", "config_reply")]
     needs_deep = any(p[0] == "find" for p in deferred)
-    needs_fresh = config_changed or any(p[0] in ("check", "find") for p in deferred)
+    needs_fresh = (config_changed and saved_ok) or any(p[0] in ("check", "find") for p in deferred)
     now_m = time.monotonic()
     now_ist = datetime.now(IST)
     in_peak = cache["peak_start"] <= now_ist.hour < cache["peak_end"]
@@ -217,6 +279,8 @@ async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
         # Only forget items we actually fetched and saw out of stock
         # (uses all fetched watches so unwatched items still clear when they sell out)
         state.notified_urls -= out_of_stock_urls
+        if config_changed:
+            state.notified_urls -= ({w.url for w in watches} - {w.url for w in matched})
         if new and send_telegram_message(format_stock_alert(new)):
             state.notified_urls.update(w.url for w in new)
         state.save()
