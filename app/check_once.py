@@ -160,9 +160,11 @@ def parse_commands(state: BotState) -> list[tuple[str, str, str]]:
 
 
 async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
-    """Poll Telegram every tick; scrape HMT every scrape_every seconds or on check/find."""
+    """Poll Telegram every tick; scrape HMT every scrape_every s or immediately on check/find/watch/price change."""
+    prev_kws, prev_price = list(state.keywords), state.price
     pending = parse_commands(state)
     state.save()  # persist offset/keywords even if scraping fails below
+    config_changed = (state.keywords != prev_kws) or (state.price != prev_price)
 
     immediate = [p for p in pending if p[0] == "reply"]
     for _, reply, chat_id in immediate:
@@ -170,7 +172,7 @@ async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
 
     deferred = [p for p in pending if p[0] != "reply"]
     needs_deep = any(p[0] == "find" for p in deferred)
-    needs_fresh = any(p[0] in ("check", "find") for p in deferred)
+    needs_fresh = config_changed or any(p[0] in ("check", "find") for p in deferred)
     now_m = time.monotonic()
     now_ist = datetime.now(IST)
     in_peak = cache["peak_start"] <= now_ist.hour < cache["peak_end"]
