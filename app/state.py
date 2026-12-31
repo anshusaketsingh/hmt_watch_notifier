@@ -23,7 +23,13 @@ class BotState:
         except (json.JSONDecodeError, OSError):
             return
         if isinstance(data.get("keywords"), list):
-            self.keywords = [str(k).lower() for k in data["keywords"]]
+            normalized: list[str] = []
+            for item in data["keywords"]:
+                for part in str(item).split(","):
+                    kw = part.strip().lower()
+                    if kw and kw not in normalized:
+                        normalized.append(kw)
+            self.keywords = normalized
         if "price" in data:
             p = data.get("price")
             self.price = int(p) if isinstance(p, (int, float)) and p > 0 else None

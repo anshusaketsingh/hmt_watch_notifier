@@ -130,22 +130,30 @@ def parse_commands(state: BotState) -> list[tuple[str, str, str]]:
                 except ValueError:
                     pending.append(("reply", "Invalid price. Try: price 5000, price 5k, or price off", chat_id))
         elif cmd.startswith("watch "):
-            kw = cmd[6:].strip()
-            if kw == "all":
+            raw_kws = [k.strip() for k in cmd[6:].split(",") if k.strip()]
+            if not raw_kws:
+                pending.append(("reply", "Usage: watch <keyword> (comma-separated allowed, or 'watch all')", chat_id))
+            elif "all" in raw_kws:
                 state.keywords = []
                 pending.append(("reply", "Now watching ALL HMT watches.", chat_id))
-            elif kw:
-                if kw not in state.keywords:
-                    state.keywords.append(kw)
-                pending.append(("reply", f"Added '{kw}'. Watching: {', '.join(state.keywords)}", chat_id))
-        elif cmd.startswith("unwatch "):
-            kw = cmd[8:].strip()
-            if kw in state.keywords:
-                state.keywords.remove(kw)
-                left = ", ".join(state.keywords) or "ALL watches"
-                pending.append(("reply", f"Removed '{kw}'. Now watching: {left}", chat_id))
             else:
-                pending.append(("reply", f"'{kw}' was not in your watch list.", chat_id))
+                added = []
+                for kw in raw_kws:
+                    if kw not in state.keywords:
+                        state.keywords.append(kw)
+                        added.append(kw)
+                prefix = f"Added {', '.join(repr(k) for k in added)}. " if added else "Already watching. "
+                pending.append(("reply", f"{prefix}Watching: {', '.join(state.keywords)}", chat_id))
+        elif cmd.startswith("unwatch "):
+            raw_kws = [k.strip() for k in cmd[8:].split(",") if k.strip()]
+            removed = [kw for kw in raw_kws if kw in state.keywords]
+            for kw in removed:
+                state.keywords.remove(kw)
+            if removed:
+                left = ", ".join(state.keywords) or "ALL watches"
+                pending.append(("reply", f"Removed {', '.join(repr(k) for k in removed)}. Now watching: {left}", chat_id))
+            else:
+                pending.append(("reply", f"{', '.join(repr(k) for k in raw_kws)} was not in your watch list.", chat_id))
         else:
             pending.append(("reply", "Unknown command. Send 'help'.", chat_id))
     return pending
