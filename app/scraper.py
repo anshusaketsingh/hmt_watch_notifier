@@ -60,6 +60,7 @@ class WatchItem:
     url: str
     in_stock: bool
     source: str = "hmtwatches.in"
+    stock_qty: int | None = None
 
 
 _in_product_cache: dict[str, WatchItem] = {}
@@ -164,7 +165,11 @@ def parse_hmt_product_detail(html: str, url: str) -> WatchItem | None:
     notify_el = soup.select_one("a.add-to-cart")
     has_notify = bool(notify_el and "notify me" in notify_el.get_text(" ", strip=True).lower())
     in_stock = not (has_oos or has_notify)
-    return WatchItem(title=title, price=price, url=url, in_stock=in_stock, source="hmtwatches.in")
+    qty_m = re.search(r'var\s+prodQty\s*=\s*(?:parseInt\()?"(\d+)"', html)
+    stock_qty = int(qty_m.group(1)) if qty_m else None
+    if stock_qty is not None and stock_qty <= 0:
+        in_stock = False
+    return WatchItem(title=title, price=price, url=url, in_stock=in_stock, source="hmtwatches.in", stock_qty=stock_qty)
 
 
 async def _get_in_sitemap_urls(client: httpx.AsyncClient) -> list[str]:
@@ -252,6 +257,13 @@ async def fetch_hmt_watches(
             todo = list(dict.fromkeys(prio_in + rot))[:IN_ROTATE_PER_CHECK]
         else:
             todo = prio_in[:IN_ROTATE_PER_CHECK]
+
+        # Also fetch detail pages for in-stock /all_product items so exact prodQty is shown
+        in_stock_missing_qty = [
+            w.url for w in fresh_all
+            if w.in_stock and w.stock_qty is None and w.url not in todo
+        ]
+        todo = list(dict.fromkeys(in_stock_missing_qty + todo))
 
         if todo:
             sem = asyncio.Semaphore(3 if full_scan else 2)

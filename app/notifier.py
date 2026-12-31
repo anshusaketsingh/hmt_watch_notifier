@@ -13,7 +13,8 @@ def format_stock_alert(watches: list[WatchItem]) -> str:
     ordered = sorted(watches, key=lambda w: (w.source != "hmtwatches.in", w.title))
     lines = [f"HMT Watch Alert ({len(ordered)} available):"]
     for idx, watch in enumerate(ordered, start=1):
-        lines.append(f"{idx}. {watch.title} [{watch.source}]\n   Price: {watch.price}\n   {watch.url}")
+        qty = f" | Stock: {watch.stock_qty}" if watch.stock_qty is not None else ""
+        lines.append(f"{idx}. {watch.title} [{watch.source}]\n   Price: {watch.price}{qty}\n   {watch.url}")
     return "\n\n".join(lines)
 
 
@@ -22,7 +23,10 @@ def format_listing(watches: list[WatchItem], limit: int = 40) -> str:
     ordered = sorted(watches, key=lambda w: (not w.in_stock, w.source != "hmtwatches.in", w.title))[:limit]
     lines = []
     for w in ordered:
-        mark = "IN STOCK" if w.in_stock else "out of stock"
+        if w.in_stock:
+            mark = f"IN STOCK: {w.stock_qty}" if w.stock_qty is not None else "IN STOCK"
+        else:
+            mark = "out of stock"
         lines.append(f"{'✅' if w.in_stock else '❌'} {w.title} - {w.price} ({mark}, {w.source})\n{w.url}")
     return "\n\n".join(lines)
 

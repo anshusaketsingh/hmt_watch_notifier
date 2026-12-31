@@ -3,7 +3,9 @@ import asyncio
 import logging
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 from app.config import settings
 from app.notifier import format_listing, format_stock_alert, get_updates, send_telegram_message
@@ -18,7 +20,7 @@ HELP = (
     "HMT Watch Bot - checks hmtwatches.in every 60s (30s during restocks).\n"
     "Replies arrive within ~10s while a job is active.\n\n"
     "Commands:\n"
-    "- status : your keywords + matching watches that are in stock now, with links\n"
+    "- status : your keywords + all matching watches (in stock & out of stock) with links\n"
     "- watchlist : list all watches currently being tracked (in stock & out of stock)\n"
     "- check : only the matching watches in stock right now\n"
     "- find <name> : one-time search, e.g. 'find kohinoor' (doesn't change your list)\n"
@@ -162,7 +164,14 @@ async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
     needs_deep = any(p[0] == "find" for p in deferred)
     needs_fresh = any(p[0] in ("check", "find") for p in deferred)
     now_m = time.monotonic()
-    effective_every = cache["fast_every"] if now_m < cache["fast_until"] else scrape_every
+    now_ist = datetime.now(IST)
+    in_peak = cache["peak_start"] <= now_ist.hour < cache["peak_end"]
+    if in_peak:
+        effective_every = cache["peak_every"]
+    elif now_m < cache["fast_until"]:
+        effective_every = cache["fast_every"]
+    else:
+        effective_every = scrape_every
     due = (now_m - cache["last_scrape"]) >= effective_every
 
     if due or needs_fresh or not cache["watches"]:
@@ -215,10 +224,12 @@ async def run_once(state: BotState, cache: dict, scrape_every: int) -> None:
 
     for kind, arg, chat_id in deferred:
         if kind == "status":
+            limit = 60
             reply = (f"Tracking: {kw_str}\nChecked at: {checked_at}\n"
                      f"In stock now: {len(in_stock)} of {len(matched)} matching\n\n"
-                     + (format_listing(in_stock) if in_stock else "Nothing matching is in stock right now.")
-                     + "\n\n(Use 'watchlist' to see all tracked watches, or 'find <name>' to search.)")
+                     + (format_listing(matched, limit=limit) if matched else "No watches currently match your criteria."))
+            if len(matched) > limit:
+                reply += f"\n\n...and {len(matched) - limit} more."
         elif kind == "watchlist":
             limit = 60
             reply = (f"Watchlist ({kw_str})\nChecked at: {checked_at}\n"
@@ -245,6 +256,9 @@ async def main() -> None:
     scrape_every = int(os.getenv("SCRAPE_EVERY", "60"))
     fast_every = int(os.getenv("SCRAPE_FAST_EVERY", "30"))
     fast_window = int(os.getenv("FAST_WINDOW_SECONDS", "300"))
+    peak_every = int(os.getenv("PEAK_SCRAPE_EVERY", "15"))
+    peak_start = int(os.getenv("PEAK_START_HOUR", "10"))
+    peak_end = int(os.getenv("PEAK_END_HOUR", "12"))
     state = BotState(settings.state_file, settings.parsed_keywords(), settings.parsed_price())
     cache: dict = {
         "watches": [],
@@ -253,6 +267,9 @@ async def main() -> None:
         "fast_every": fast_every,
         "fast_window": fast_window,
         "fast_until": -1e9,
+        "peak_every": peak_every,
+        "peak_start": peak_start,
+        "peak_end": peak_end,
         "last_in_stock_count": None,
     }
     end = time.monotonic() + loop_seconds

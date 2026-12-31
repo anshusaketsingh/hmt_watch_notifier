@@ -34,6 +34,9 @@ jobs:
           SCRAPE_EVERY: "60"
           SCRAPE_FAST_EVERY: "30"
           FAST_WINDOW_SECONDS: "300"
+          PEAK_SCRAPE_EVERY: "15"
+          PEAK_START_HOUR: "10"
+          PEAK_END_HOUR: "12"
         run: python -m app.check_once
       - name: Commit state
         if: always()
